@@ -1,8 +1,14 @@
 # 底稿填充助手
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Lee2277-t/workpaper-filler?include_prereleases&label=release)](https://github.com/Lee2277-t/workpaper-filler/releases/latest)
+[![Pages](https://img.shields.io/badge/Pages-%E5%9C%A8%E7%BA%BF%E8%AF%95%E7%94%A8-2ea44f)](https://lee2277-t.github.io/workpaper-filler/)
+
 把**序时账按客户汇总**，填进事务所底稿的**明细表空行**——公式一个都不动。
 
-离线单页 HTML，双击 `index.html` 就能用。文件在本机浏览器里读，不上传。
+**[在线试用（免安装）](https://lee2277-t.github.io/workpaper-filler/)** · **[下载最新版 ZIP](https://github.com/Lee2277-t/workpaper-filler/releases/latest)** · 离线单页 HTML，双击 `index.html` 就能用：文件在本机浏览器里读，不上传。
+
+![底稿填充助手界面](docs/preview.png)
 
 ## 为什么做这个
 
@@ -113,3 +119,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File test\run-all.ps1
 ## 许可
 
 MIT
+
+---
+
+更多离线小工具（审计、文档、系统）见 [awesome-lee2277](https://github.com/Lee2277-t/awesome-lee2277)。
+六个工具一次下齐：[审计工具包 v1.0](https://github.com/Lee2277-t/awesome-lee2277/releases/tag/v1.0-toolbox)。
