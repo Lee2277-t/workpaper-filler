@@ -1,8 +1,8 @@
-name: pages
+﻿name: pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -36,3 +36,4 @@ jobs:
           path: _site
       - id: deployment
         uses: actions/deploy-pages@v4
+
