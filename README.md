@@ -14,7 +14,7 @@
 
 ![底稿填充助手三步演示：传底稿和序时账 → 填科目核对 → 生成填充宏](docs/demo.gif)
 
-<sub>本工具没有「示例数据」按钮，演示里用的是两张真 Excel（`samples/wp-template.xlsx` 空白底稿 + `samples/wp-journal.xlsx` 序时账，金额是编的）：选模板 → 选序时账 → 填科目 1221 → 认出 7 户（借 211,000.00 / 贷 33,000.00）→ 下载填充宏，写入清单 7 行。GIF 144 KB。</sub>
+<sub>本工具没有「示例数据」按钮，演示里用的是两张真 Excel（samples/wp-template.xlsx 空白底稿 + samples/wp-journal.xlsx 序时账，金额是编的）：选模板 → 选序时账 → 填科目 1221 → 认出 7 户（借 211,000.00 / 贷 33,000.00）→ 下载填充宏，写入清单 7 行。GIF 144 KB。</sub>
 
 六个工具按现场顺序串起来怎么用（抽凭 → 截止 → 勾稽 → 底稿 → 函证 → 对账）：
 **[审计实习第一天：6 个离线工具 30 分钟上手](https://github.com/Lee2277-t/awesome-lee2277/blob/main/docs/audit-toolbox-30min.md)**
