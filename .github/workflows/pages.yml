@@ -38,3 +38,23 @@ jobs:
         if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
+  # 回归：独立 job，与 deploy 互不 needs（测试红了不挡发布，发布失败也不吞测试）。
+  # 仓库没有 package.json、也没有第三方依赖：用例只 require node: 内置模块、
+  # 仓库自己的 core.js 与 vendor/xlsx.full.min.js，所以没有 install 步骤。
+  # 文件顺序与 test/run-all.ps1 的 $suites 一致，显式列出而不是靠目录扫描。
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: run test suites
+        run: |
+          node --test --test-reporter=spec \
+            test/core.test.js \
+            test/fixes.test.js \
+            test/limits.test.js \
+            test/export.test.js \
+            test/ui-smoke.test.js
+
