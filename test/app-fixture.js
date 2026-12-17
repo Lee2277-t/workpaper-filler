@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const root = path.join(__dirname, '..');
 const XLSX = require('../vendor/xlsx.full.min.js');
 const Core = require('../core');
-const source = ['vendor/xlsx.full.min.js', 'core.js', 'app.js'].map(file =>
+const source = ['vendor/xlsx.full.min.js', 'core.js', 'expense-core.js', 'audit.js', 'sap-ed.js', 'app.js'].map(file =>
   new vm.Script(fs.readFileSync(path.join(root, file), 'utf8'), { filename: file })
 );
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
@@ -26,6 +26,8 @@ function createApp() {
     return {
       value: '', textContent: '', disabled: false, files: null, style: {}, download: '',
       children: [],
+      setAttribute(name, value) { this[name] = value; },
+      getAttribute(name) { return this[name] || null; },
       get innerHTML() { return markup; },
       set innerHTML(value) { markup = value; this.children.length = 0; },
       classList: {
@@ -112,6 +114,15 @@ function createApp() {
     loadTemplate(wb) { return loadWorkbook('tplFile', wb, '合成底稿.xlsx'); },
     loadData(wb) { return loadWorkbook('dataFile', wb, '合成序时账.xlsx'); },
     loadCsv(csv) { return loadFile('dataFile', csv, '合成序时账.csv'); },
+    loadBatchBalance(wb) { return loadWorkbook('batchBalanceFile', wb, '合成科目余额表.xlsx'); },
+    loadBatchJournal(wb) { return loadWorkbook('batchJournalFile', wb, '合成序时账.xlsx'); },
+    async loadBatchTemplates(templates) {
+      el('batchTemplates').files = templates.map(([name, wb]) =>
+        new File([XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })], name)
+      );
+      fire('batchTemplates', 'change');
+      await new Promise(setImmediate);
+    },
     setSubject(value) {
       el('subject').value = value;
       fire('subject', 'input');

@@ -15,7 +15,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.4.3';
+  var VERSION = '0.9.1';
 
   /* ---------------- 基础 ---------------- */
 
@@ -49,60 +49,153 @@
   var J_DEBIT = /借方|debit/;
   var J_CREDIT = /贷方|credit/;
   var J_PARTY = /客户|供应商|往来|单位名称|客商/;
+  var J_AUX = /^(辅助项|辅助核算|辅助核算名称|核算项目|辅助项目)$/;
   var J_PARTY_CODE = /代码|编码|编号/;
   var J_SUMMARY = /摘要|说明|事由/;
 
-  /** 找序时账表头（表头可能在第 2-5 行，前面有标题行） */
+  /** 找序时账表头（兼容单行表头、ERP 两行报告式表头、透视优化版单行表头） */
   function detectJournal(rows, firstRow) {
     var best = null;
     var start = firstRow || 0;
-    var limit = Math.min(rows.length, start + 12);
+    var limit = Math.min(rows.length, start + 20);
     for (var r = start; r < limit; r++) {
       var row = rows[r] || [];
-      var cols = { date: -1, code: -1, name: -1, debit: -1, credit: -1, party: -1, partyCode: -1, summary: -1 };
+      var next = rows[r + 1] || [];
+      var cols = { date: -1, month: -1, day: -1, year: -1, code: -1, name: -1, debit: -1, credit: -1,
+        party: -1, partyCols: [], aux: -1, partyCode: -1, summary: -1 };
+      var debitLocal = -1, creditLocal = -1;
       for (var c = 0; c < row.length; c++) {
         var h = str(row[c]).trim();
         if (!h || h.length > 16) continue;
         var n = norm(h);
         if (cols.date < 0 && J_DATE.test(n)) cols.date = c;
-        else if (cols.debit < 0 && J_DEBIT.test(n)) cols.debit = c;
-        else if (cols.credit < 0 && J_CREDIT.test(n)) cols.credit = c;
+        else if (n === '年' && cols.year < 0) cols.year = c;
+        else if (n === '月' && cols.month < 0) cols.month = c;
+        else if (n === '日' && cols.day < 0) cols.day = c;
+        else if (J_DEBIT.test(n)) {
+          if (cols.debit < 0) cols.debit = c;
+          if (/本币/.test(n)) debitLocal = c;
+        }
+        else if (J_CREDIT.test(n)) {
+          if (cols.credit < 0) cols.credit = c;
+          if (/本币/.test(n)) creditLocal = c;
+        }
         else if (cols.code < 0 && J_CODE.test(n)) cols.code = c;
         else if (cols.name < 0 && J_NAME.test(n)) cols.name = c;
+        else if (J_AUX.test(n)) {
+          if (cols.aux < 0) cols.aux = c;
+        }
         else if (J_PARTY.test(n)) {
-          // 「客户档案代码」和「客户档案名称」都命中客户，取名称那一列
+          // 「客户档案代码」和「客户档案名称」都命中客户，取名称那一列；
+          // 用友 U8 等常同时存在「客户」「供应商」两列，全部收入 partyCols 逐行取非空
           if (J_PARTY_CODE.test(n)) { if (cols.partyCode < 0) cols.partyCode = c; }
-          else if (cols.party < 0) cols.party = c;
+          else {
+            if (cols.party < 0) cols.party = c;
+            cols.partyCols.push(c);
+          }
         }
         else if (cols.summary < 0 && J_SUMMARY.test(n)) cols.summary = c;
       }
+      if (cols.aux >= 0 && cols.partyCols.indexOf(cols.aux) < 0) cols.partyCols.push(cols.aux);
+      if (debitLocal >= 0) cols.debit = debitLocal;
+      if (creditLocal >= 0) cols.credit = creditLocal;
+
+      var subRowIndex = -1;
+      // 检查是否为 ERP 双行表头（如上行 年/借方/贷方，下行 月/日/原币/本币/原币/本币）
+      var nextTokens = [];
+      for (var nc = 0; nc < next.length; nc++) {
+        var nt = norm(next[nc]);
+        if (nt) nextTokens.push(nt);
+      }
+      var isTwoRow = nextTokens.length > 0 && (
+        nextTokens.indexOf('原币') >= 0 || nextTokens.indexOf('本币') >= 0 ||
+        (cols.year >= 0 && nextTokens.indexOf('月') >= 0)
+      );
+      if (isTwoRow && cols.code >= 0) {
+        subRowIndex = r + 1;
+        for (var sc = 0; sc < next.length; sc++) {
+          var sn = norm(next[sc]);
+          if (sn === '月' && cols.month < 0) cols.month = sc;
+          if (sn === '日' && cols.day < 0) cols.day = sc;
+        }
+        // 在借方/贷方表头下优先定位「本币」列
+        if (cols.debit >= 0) {
+          if (norm(next[cols.debit + 1]) === '本币') cols.debit = cols.debit + 1;
+          else if (norm(next[cols.debit]) === '本币') cols.debit = cols.debit;
+        }
+        if (cols.credit >= 0) {
+          if (norm(next[cols.credit + 1]) === '本币') cols.credit = cols.credit + 1;
+          else if (norm(next[cols.credit]) === '本币') cols.credit = cols.credit;
+        }
+      }
+      // 兼容处理版单行表头：金额四列为「原币 本币 原币 本币」（无借方/贷方字样）
+      if (cols.code >= 0 && cols.debit < 0 && cols.credit < 0) {
+        var origCols = [], localCols = [];
+        for (var oc = 0; oc < row.length; oc++) {
+          var on = norm(row[oc]);
+          if (on === '原币') origCols.push(oc);
+          if (on === '本币') localCols.push(oc);
+        }
+        if (localCols.length >= 2) {
+          cols.debit = localCols[0];
+          cols.credit = localCols[1];
+        } else if (origCols.length >= 2) {
+          cols.debit = origCols[0];
+          cols.credit = origCols[1];
+        }
+      }
+      if (cols.date < 0 && cols.month >= 0) cols.date = cols.month;
       var score = (cols.debit >= 0 ? 2 : 0) + (cols.credit >= 0 ? 2 : 0) + (cols.code >= 0 ? 2 : 0) +
-        (cols.name >= 0 ? 1 : 0) + (cols.party >= 0 ? 1 : 0) + (cols.date >= 0 ? 1 : 0);
+        (cols.name >= 0 ? 1 : 0) + ((cols.party >= 0 || cols.aux >= 0) ? 1 : 0) + (cols.date >= 0 ? 1 : 0);
       if (cols.debit >= 0 && cols.credit >= 0 && cols.code >= 0 && (!best || score > best.score)) {
-        best = { rowIndex: r, cols: cols, score: score, heads: row };
+        best = {
+          rowIndex: r,
+          subRowIndex: subRowIndex,
+          dataStart: subRowIndex >= 0 ? subRowIndex + 1 : r + 1,
+          cols: cols,
+          score: score,
+          heads: row,
+          subHeads: subRowIndex >= 0 ? next : null
+        };
       }
     }
     return best;
   }
 
+  function firstNonEmptyCol(row, colList) {
+    for (var i = 0; i < colList.length; i++) {
+      var ci = colList[i];
+      if (ci < 0) continue;
+      var v = str(row[ci]).trim();
+      if (v) return v;
+    }
+    return '';
+  }
+
   function readJournal(rows, header) {
     var out = [], skipped = 0;
     if (!header) return { records: out, skipped: 0 };
-    var partyCol = header.cols.party >= 0 ? header.cols.party : header.cols.partyCode;
-    for (var r = header.rowIndex + 1; r < rows.length; r++) {
+    var partyCols = (header.cols.partyCols && header.cols.partyCols.length)
+      ? header.cols.partyCols.slice()
+      : [header.cols.party >= 0 ? header.cols.party : (header.cols.aux >= 0 ? header.cols.aux : header.cols.partyCode)];
+    if (header.cols.partyCode >= 0 && partyCols.indexOf(header.cols.partyCode) < 0 && header.cols.party < 0 && header.cols.aux < 0) {
+      partyCols.push(header.cols.partyCode);
+    }
+    var startRow = header.dataStart !== undefined ? header.dataStart : header.rowIndex + 1;
+    for (var r = startRow; r < rows.length; r++) {
       var row = rows[r] || [];
-      var code = str(row[header.cols.code]).trim();
+      var code = str(row[header.cols.code]).trim().replace(/^(\d+)\.0+$/, '$1');
       var name = header.cols.name >= 0 ? str(row[header.cols.name]).trim() : '';
       var d = header.cols.debit >= 0 ? toCents(row[header.cols.debit]) : null;
       var c = header.cols.credit >= 0 ? toCents(row[header.cols.credit]) : null;
       if (!code && !name && d === null && c === null) continue;
-      if (!code) { skipped++; continue; }
+      if (!code || /^(总计|合计|小计|单位[:：])/.test(code)) { skipped++; continue; }
       var record = {
         code: code,
         name: name,
         debit: d || 0,
         credit: c || 0,
-        party: partyCol >= 0 ? str(row[partyCol]).trim() : '',
+        party: firstNonEmptyCol(row, partyCols),
         summary: header.cols.summary >= 0 ? str(row[header.cols.summary]).trim() : ''
       };
       if (d === null && str(row[header.cols.debit]).trim()) {
@@ -115,9 +208,26 @@
     return { records: out, skipped: skipped };
   }
 
-  /** ERP 导出的「客户档案－XXX」前缀去掉，底稿里只留单位名 */
+  /** ERP 导出的「客户档案－XXX」或「【客商辅助核算：XXX】」前缀去掉，底稿里只留单位名 */
   function cleanParty(name) {
-    return str(name).replace(/^客户档案\s*[－\-—–]\s*/, '').replace(/^客商\s*[－\-—–]\s*/, '').trim();
+    var s = str(name).trim();
+    if (!s) return '';
+    // ERP 辅助项：【客商辅助核算：XX】【资产包辅助核算：YY】
+    if (s.indexOf('【') >= 0 && s.indexOf('】') >= 0) {
+      var re = /【([^】]+)】/g, m, firstVal = '';
+      while ((m = re.exec(s))) {
+        var body = m[1];
+        var sep = body.indexOf('：') >= 0 ? '：' : (body.indexOf(':') >= 0 ? ':' : '');
+        if (!sep) continue;
+        var label = body.slice(0, body.indexOf(sep)).trim();
+        var val = body.slice(body.indexOf(sep) + 1).trim();
+        if (!val) continue;
+        if (/客商|客户|供应商|往来/.test(label)) return val;
+        if (!firstVal) firstVal = val;
+      }
+      if (firstVal) return firstVal;
+    }
+    return s.replace(/^客户档案\s*[－\-—–]\s*/, '').replace(/^客商\s*[－\-—–]\s*/, '').trim();
   }
 
   function matchesSubject(record, key) {
@@ -160,6 +270,170 @@
       o.balance = o.debit - o.credit;
       return o;
     });
+  }
+
+  /* ---------------- 批量底稿：科目余额表 ---------------- */
+
+  function balanceHeader(row, next) {
+    var cols = { code: -1, name: -1, party: -1, partyCols: [], open: -1, direction: -1,
+      openDebit: -1, openCredit: -1, debit: -1, credit: -1 };
+    var period = '', twoRows = false;
+    var accountSummary = row.some(function (title) { return norm(title) === '账户代码'; }) &&
+      next.some(function (title) { return norm(title) === '账户代码1'; });
+    for (var c = 0; c < Math.max(row.length, next.length); c++) {
+      var h = str(row[c]).replace(/\s/g, '');
+      var sub = norm(next[c]);
+      if (/^(会计)?科目(代码|编码|编号)$/.test(h)) cols.code = c;
+      if (/^(会计)?科目(名称|全称)?$/.test(h)) cols.name = c;
+      if ((J_PARTY.test(h) || /^(公司名称|辅助核算|辅助项|辅助核算名称|核算项目名称|辅助项目名称)$/.test(h)) &&
+        !/科目|类型|类别/.test(h) && !J_PARTY_CODE.test(h)) {
+        if (cols.party < 0) cols.party = c;
+        cols.partyCols.push(c);
+      }
+      if (accountSummary) {
+        if (sub === '账户代码1') cols.code = c;
+        if (sub === '账户名称1') cols.name = c;
+        if (sub === '账户名称2') { cols.party = c; cols.partyCols = [c]; }
+        twoRows = true;
+      }
+      if (h) period = /^(期初|本期|期间发生额)/.test(h) ? h : '';
+      if (/^(期初)?(?:余额)?(?:方向|借贷方向)$/.test(h)) cols.direction = c;
+      var direction = /借方/.test(h) ? 'Debit' : (/贷方/.test(h) ? 'Credit' : '');
+      if (period && !direction && /^(借方|贷方)(金额|余额|发生额)?$/.test(sub)) {
+        direction = /^借/.test(sub) ? 'Debit' : 'Credit';
+        twoRows = true;
+      }
+      if (/^期初/.test(period) && direction) cols['open' + direction] = c;
+      else if (/^期初(余额|金额|数)$/.test(h)) cols.open = c;
+      if (/^(本期|期间发生额)/.test(period) && direction) cols[direction.toLowerCase()] = c;
+    }
+    if (cols.code < 0 || (cols.open < 0 && (cols.openDebit < 0 || cols.openCredit < 0))) return null;
+    return { cols: cols, height: twoRows ? 2 : 1 };
+  }
+
+  function readBalance(rows, firstRow) {
+    var start = firstRow || 0, header, r;
+    for (r = start; r < Math.min(rows.length, start + 30); r++) {
+      header = balanceHeader(rows[r] || [], rows[r + 1] || []);
+      if (header) break;
+    }
+    if (!header) return null;
+    var c = header.cols, records = [];
+    var split = c.openDebit >= 0 && c.openCredit >= 0;
+    for (r += header.height; r < rows.length; r++) {
+      var row = rows[r] || [];
+      var code = norm(str(row[c.code]).trim().replace(/^(\d+)\.0+$/, '$1'));
+      if (!/^\d[\da-z]*(?:[.\-_/][\da-z]+)*$/.test(code)) continue;
+      var direction = norm(row[c.direction]);
+      var validDirection = /^(借|贷)(方)?$/.test(direction);
+      var amount = function (col) {
+        if (col < 0) return null;
+        var raw = str(row[col]).trim();
+        return !raw || /^[-—–]+$/.test(raw) ? 0 : toCents(raw);
+      };
+      var open = split ? [amount(c.openDebit), amount(c.openCredit)] : [amount(c.open)];
+      var debit = amount(c.debit), credit = amount(c.credit);
+      var invalid = open.indexOf(null) >= 0 || (c.debit >= 0 && debit === null) ||
+        (c.credit >= 0 && credit === null) || (!split && direction && !validDirection && !(direction === '平' && open[0] === 0));
+      records.push({
+        code: code, name: str(row[c.name]).trim(),
+        party: cleanParty(firstNonEmptyCol(row, c.partyCols && c.partyCols.length ? c.partyCols : [c.party])),
+        open: split ? open[0] - open[1] : open[0] * (/^贷/.test(direction) ? -1 : 1),
+        openDebit: split ? open[0] : null, openCredit: split ? open[1] : null,
+        debitBasis: split || validDirection, debit: debit, credit: credit,
+        error: invalid ? '科目余额表第 ' + (r + 1) + ' 行金额或余额方向读不出。' : ''
+      });
+    }
+    return { records: records };
+  }
+
+  function accountContains(parent, code) {
+    if (parent === code) return true;
+    if (code.indexOf(parent) !== 0) return false;
+    return /^[.\-_/]|^(?:\d{2})+$/.test(code.slice(parent.length));
+  }
+
+  function topAccountRows(rows) {
+    return rows.filter(function (item) {
+      return !rows.some(function (other) {
+        return other.code !== item.code && accountContains(other.code, item.code);
+      });
+    });
+  }
+
+  function prepareBatchAccount(journal, balances, code, sign, openingText) {
+    var journalRows = journal.filter(function (r) { return accountContains(code, norm(r.code)); });
+    var balanceRows = balances.filter(function (r) { return accountContains(code, r.code); });
+    var badJournal = findJournalAmountIssue(journalRows, '');
+    if (badJournal) return { error: '序时账' + badJournal.amountError };
+    if (journalRows.some(function (r) { return !cleanParty(r.party); })) {
+      return { error: '序时账有分录缺客户或供应商名称，请补齐后重试。' };
+    }
+    if (!balanceRows.length) return { error: '所选科目在科目余额表中没有记录。' };
+    var badBalance = balanceRows.find(function (r) { return r.error; });
+    if (badBalance) return { error: badBalance.error };
+    var parties = summarizeByParty(journalRows, '');
+    var accountRows = topAccountRows(balanceRows.filter(function (r) { return !r.party; }));
+    var detailByParty = Object.create(null);
+    balanceRows.forEach(function (r) {
+      if (!r.party) return;
+      if (!detailByParty[r.party]) detailByParty[r.party] = [];
+      detailByParty[r.party].push(r);
+    });
+    var detailRows = [];
+    Object.keys(detailByParty).forEach(function (name) {
+      detailRows = detailRows.concat(topAccountRows(detailByParty[name]));
+    });
+    var controlRows = accountRows.length ? accountRows : detailRows;
+    var seen = Object.create(null);
+    if (accountRows.some(function (r) {
+      if (seen[r.code]) return true;
+      seen[r.code] = true;
+      return false;
+    })) return { error: '科目余额表同一科目有多条汇总，请先选定期间、币种及账套。' };
+    var openingValue = function (r) { return r.debitBasis ? r.open * sign : r.open; };
+    var sum = function (rows, get) { return rows.reduce(function (n, r) { return n + get(r); }, 0); };
+    var controlOpen = sum(controlRows, openingValue);
+    for (var i = 0; i < 2; i++) {
+      var key = i === 0 ? 'debit' : 'credit';
+      if (controlRows.some(function (r) { return r[key] === null; })) continue;
+      var control = sum(controlRows, function (r) { return r[key]; });
+      var actual = sum(parties, function (p) { return p[key]; });
+      if (actual !== control) {
+        return { error: (i === 0 ? '借方' : '贷方') + '发生额不一致：序时账 ' +
+          moneyText(actual) + '，余额表 ' + moneyText(control) + '。' };
+      }
+    }
+    var openCents = Object.create(null);
+    detailRows.forEach(function (r) { openCents[r.party] = (openCents[r.party] || 0) + openingValue(r); });
+    var override = parseOpening(openingText);
+    if (override.bad.length) return { error: '客户期初第 ' + override.bad[0].line + ' 行读不出，请粘贴客户名称和金额两列。' };
+    Object.keys(override.map).forEach(function (name) { openCents[name] = override.map[name]; });
+    var names = Object.keys(openCents);
+    var detailOpen = sum(names, function (name) { return openCents[name]; });
+    if (detailOpen !== controlOpen) {
+      return { error: '客户期初合计 ' + moneyText(detailOpen) + '，科目期初 ' +
+        moneyText(controlOpen) + '。请补齐客户期初。' };
+    }
+    var openingDebit = sum(accountRows, function (r) { return r.openDebit || 0; });
+    var openingCredit = sum(accountRows, function (r) { return r.openCredit || 0; });
+    if (openingDebit > 0 && openingCredit > 0) {
+      var customerDebit = sum(names, function (name) { return Math.max(openCents[name] * sign, 0); });
+      var customerCredit = sum(names, function (name) { return Math.max(-openCents[name] * sign, 0); });
+      if (customerDebit !== openingDebit || customerCredit !== openingCredit) {
+        return { error: '科目期初借方 ' + moneyText(openingDebit) + '、贷方 ' +
+          moneyText(openingCredit) + '，请补齐两边的客户期初。' };
+      }
+    }
+    var known = Object.create(null);
+    parties.forEach(function (p) { known[p.party] = true; });
+    names.forEach(function (name) {
+      if (openCents[name] && !known[name]) parties.push({ party: name, debit: 0, credit: 0 });
+    });
+    parties.forEach(function (p) {
+      if (!(p.party in openCents)) openCents[p.party] = 0;
+    });
+    return { parties: parties, openCents: openCents };
   }
 
   /* ---------------- 底稿明细表 ---------------- */
@@ -796,6 +1070,8 @@
     readJournal: readJournal,
     findJournalAmountIssue: findJournalAmountIssue,
     summarizeByParty: summarizeByParty,
+    readBalance: readBalance,
+    prepareBatchAccount: prepareBatchAccount,
     detectDetail: detectDetail,
     findBlankRows: findBlankRows,
     isRowBoundary: isRowBoundary,

@@ -2,18 +2,225 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta id="excelLocalToken" name="excel-local-token" content="">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>底稿填充助手</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header>
-  <h1>底稿填充助手 <span class="ver">v0.4.3</span></h1>
-  <p class="sub">把序时账按客户汇总，填进底稿明细表的空格。<b>插行时，扩展合计范围前会询问确认。</b>文件只在本机浏览器里读，不上传。</p>
+  <h1>底稿填充助手 <span class="ver">v0.9.1</span></h1>
+  <p class="sub">适配用友（NC/NCC/U8/T+）等序时账与科目余额表，自动填充往来/损益类底稿，并支持序时账透视优化与对方科目推导。文件在本机处理。</p>
 </header>
 
 <main>
-  <section class="card">
+  <section class="card" id="expenseSection" aria-labelledby="expenseTitle">
+    <div class="row batchHeading">
+      <h2 id="expenseTitle">损益类底稿自动填制（税金 / 销售 / 管理 / 财务 / 投资收益 / 营业外）</h2>
+      <span class="hint">自动识别 HC / HD / HE / HF / HI / HJ / HK 原始模板，保留原公式</span>
+    </div>
+    <div class="batchFiles">
+      <div>
+        <label for="expCurJournal">本期序时账（必填）</label>
+        <input type="file" id="expCurJournal" accept=".xlsx,.xls,.xlsm,.csv" multiple>
+        <p id="expCurInfo" class="hint" aria-live="polite">兼容原始双行表头与透视优化版；传多个文件时自动取记录多者。</p>
+      </div>
+      <div>
+        <label for="expPriorJournal">上期序时账（可选）</label>
+        <input type="file" id="expPriorJournal" accept=".xlsx,.xls,.xlsm,.csv" multiple>
+        <p id="expPriorInfo" class="hint" aria-live="polite">用于自动填入上期审定数与上年同期月明细，新成立公司可留空。</p>
+      </div>
+      <div>
+        <label for="expBalance">科目余额表（可选核对）</label>
+        <input type="file" id="expBalance" accept=".xlsx,.xls,.csv">
+        <p id="expBalanceInfo" class="hint" aria-live="polite">上传后自动与序时账损益科目发生额交叉核对。</p>
+      </div>
+      <div>
+        <label for="expTemplates">原始底稿模板（多选）</label>
+        <input type="file" id="expTemplates" accept=".xlsx,.xlsm" multiple>
+        <p id="expTplInfo" class="hint" aria-live="polite">可同时选 HC / HD / HE / HF / HI / HJ / HK 空白模板，按工作表名自动识别科目。</p>
+      </div>
+    </div>
+    <div class="row batchActions">
+      <label>被审计单位 <input type="text" id="expCompany" size="28" placeholder="可从序时账自动带出，也可手改"></label>
+      <label>截止日/期间 <input type="text" id="expPeriodEnd" size="12" placeholder="2026/12/31"></label>
+      <label>编制人 <input type="text" id="expPreparer" size="9"></label>
+      <label>复核人 <input type="text" id="expReviewer" size="9"></label>
+      <label>编制日期 <input type="text" id="expPreparedDate" size="11" placeholder="2027/1/5"></label>
+      <label>复核日期 <input type="text" id="expReviewedDate" size="11" placeholder="2027/1/7"></label>
+    </div>
+    <p class="hint">以上 6 项写入模板「目录」页并自动联动各表头；留空的字段不改原值。</p>
+
+    <div id="expMappingWrap" class="tableWrap hidden">
+      <h3 class="subHead">科目归属核对表（自动剔除「期间损益结转」，可调整归属并记住）</h3>
+      <table>
+        <thead>
+          <tr><th>科目</th><th>序时账项目</th><th>摘要示例</th><th class="num">本期净额</th><th class="num">上期净额</th><th>映射到底稿项目</th><th>状态</th></tr>
+        </thead>
+        <tbody id="expMappingBody"></tbody>
+      </table>
+    </div>
+
+    <div id="expTemplateWrap" class="tableWrap hidden">
+      <h3 class="subHead">底稿写入预览与自检</h3>
+      <table>
+        <thead>
+          <tr><th>原始模板</th><th>识别科目</th><th>将写入单元格</th><th>核对结果与提示</th></tr>
+        </thead>
+        <tbody id="expTemplateBody"></tbody>
+      </table>
+    </div>
+
+    <div class="row batchActions">
+      <button id="genExpense" type="button" disabled>生成损益底稿 ZIP</button>
+      <button id="expResetMap" class="ghost" type="button">重置已保存映射</button>
+      <p id="expSummary" class="hint" aria-live="polite"></p>
+    </div>
+    <p id="expModeHint" class="hint">损益类底稿需保留原公式并重算缓存，请双击 Start-Excel-Mode.cmd 开启本机 Excel 保真模式后生成。</p>
+  </section>
+
+  <section class="card" id="optSection" aria-labelledby="optTitle">
+    <div class="row batchHeading">
+      <h2 id="optTitle">序时账优化转换（原始导出 → 透视汇总优化版）</h2>
+      <span class="hint">清除标题与合并双行表头，并在 Sheet1 生成按「科目名称 × 月」的数据透视表</span>
+    </div>
+    <div class="row">
+      <label>原始序时账（可多选） <input type="file" id="optFiles" accept=".xlsx,.xls,.xlsm" multiple></label>
+      <label>表头与透视金额列
+        <select id="optHeaderStyle">
+          <option value="clear">借方本币 / 贷方本币（推荐，清晰不易混）</option>
+          <option value="legacy">原币 / 原币2（完全沿用附件2表头）</option>
+        </select>
+      </label>
+      <label>透视表展示科目
+        <select id="optFilter">
+          <option value="all">全部科目</option>
+          <option value="pnl">仅损益类（6403/6601/6602/6603/6111/6301/6711）</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="optCounterpart" checked> 追加「对方科目 / 匹配类型」列</label>
+      <label><input type="checkbox" id="optExcludeClosing"> 剔除「期间损益结转」行</label>
+    </div>
+    <div id="optTableWrap" class="tableWrap hidden">
+      <table>
+        <thead>
+          <tr><th>原始文件</th><th>表头类型</th><th class="num">分录行数</th><th class="num">科目数</th><th class="num">借方合计</th><th class="num">贷方合计</th><th>状态</th></tr>
+        </thead>
+        <tbody id="optRows"></tbody>
+      </table>
+    </div>
+    <div class="row batchActions">
+      <button id="genOpt" type="button" disabled>输出优化版序时账</button>
+      <p id="optSummary" class="hint" aria-live="polite"></p>
+    </div>
+    <p id="optModeHint" class="hint">纯浏览器模式输出含汇总表 Sheet1 + 单行表头明细表的 XLSX；通过 Start-Excel-Mode.cmd 启动时自动创建原生 Excel 可交互数据透视表。</p>
+  </section>
+
+  <section class="card" aria-labelledby="batchTitle">
+    <div class="row batchHeading">
+      <h2 id="batchTitle">批量填充底稿</h2>
+      <a class="hint" href="#singleMode">单份底稿、手填范围或生成宏</a>
+    </div>
+    <div class="batchFiles">
+      <div>
+        <label for="batchBalanceFile">科目余额表</label>
+        <input type="file" id="batchBalanceFile" accept=".xlsx,.xls,.csv">
+        <select id="batchBalanceSheet" class="hidden" aria-label="科目余额表工作表"></select>
+        <p id="batchBalanceInfo" class="hint" aria-live="polite"></p>
+      </div>
+      <div>
+        <label for="batchJournalFile">序时账</label>
+        <input type="file" id="batchJournalFile" accept=".xlsx,.xls,.csv">
+        <select id="batchJournalSheet" class="hidden" aria-label="序时账工作表"></select>
+        <p id="batchJournalInfo" class="hint" aria-live="polite"></p>
+      </div>
+      <div>
+        <label for="batchTemplates">原始底稿模板</label>
+        <input type="file" id="batchTemplates" accept=".xlsx,.xlsm" multiple>
+        <p id="batchTemplateInfo" class="hint" aria-live="polite">可一次选中多份工作簿。</p>
+      </div>
+    </div>
+    <p class="hint">可在每份模板下勾选导出时显示的表。未勾选的表会隐藏，公式引用仍保留。</p>
+    <div id="batchTable" class="tableWrap hidden">
+      <table>
+        <thead><tr><th>原始模板</th><th>科目</th><th>明细表 / 分组</th><th>客户期初补录</th><th>处理状态</th></tr></thead>
+        <tbody id="batchRows"></tbody>
+      </table>
+    </div>
+    <div class="row batchActions">
+      <button id="genBatch" type="button" disabled>下载可生成底稿 ZIP</button>
+      <p id="batchSummary" class="hint" aria-live="polite"></p>
+    </div>
+    <details id="agingPanel" class="batchActions">
+      <summary>往来账龄快速试算（先进先出 FIFO，可选）</summary>
+      <p class="hint">基于上方已上传的科目余额表和序时账，按先进先出倒推各往来单位账龄；可补传更早年度序时账细分 1 年以上区间。</p>
+      <div class="row batchActions">
+        <label>往来科目 <select id="agingSubject"></select></label>
+        <label>方向
+          <select id="agingSign">
+            <option value="1">资产类（借方增加，如应收/其他应收/预付）</option>
+            <option value="-1">负债类（贷方增加，如应付/其他应付/预收）</option>
+          </select>
+        </label>
+        <label>截止日期 <input type="text" id="agingCutoff" size="11" value="2026-12-31" placeholder="2026-12-31"></label>
+        <label>更早年度序时账（可选） <input type="file" id="agingPriorJournals" accept=".xlsx,.xls,.xlsm,.csv" multiple></label>
+        <button id="genAging" class="ghost" type="button">试算并下载账龄表 XLSX</button>
+      </div>
+      <p id="agingInfo" class="hint" aria-live="polite"></p>
+    </details>
+    <p id="batchExportMode" class="hint">直接打开网页时，生成 XLSX 会重写工作簿。需要保留格式或自动插行，请双击 Start-Excel-Mode.cmd。</p>
+    <button id="stopExcelMode" class="ghost hidden" type="button">关闭本机 Excel 模式</button>
+  </section>
+
+  <section class="card" aria-labelledby="auditTitle">
+    <h2 id="auditTitle">应收账款底稿补充</h2>
+    <div class="row">
+      <label>底稿 <input type="file" id="auditBook" accept=".xlsx,.xlsm"></label>
+      <label>序时账 <input type="file" id="auditLedger" accept=".xlsx,.xls,.csv"></label>
+    </div>
+    <p id="auditFileInfo" class="hint" aria-live="polite"></p>
+    <details id="sapImport" class="batchActions">
+      <summary>从 SAP 原始数据生成 ED 底稿</summary>
+      <p class="hint">上方选择空白 ED 模板和序时账，再导入同一公司、同一年度的两份余额表。关联方名单可按客户编号补充分组。</p>
+      <div class="batchFiles">
+        <div><label for="sapControl">SAP 科目余额表</label><input id="sapControl" type="file" accept=".xlsx,.xls"></div>
+        <div><label for="sapCustomers">SAP 客户往来余额表</label><input id="sapCustomers" type="file" accept=".xlsx,.xls"></div>
+        <div><label for="sapGroups">关联方名单（可选）</label><input id="sapGroups" type="file" accept=".xlsx,.xls,.csv"></div>
+      </div>
+      <div class="row batchActions">
+        <label>公司代码 <input id="sapCompany" type="text" size="8"></label>
+        <label>会计年度 <input id="sapYear" type="text" inputmode="numeric" maxlength="4" size="6"></label>
+      </div>
+    </details>
+    <div class="row batchActions">
+      <label>编制人 <input type="text" id="auditPreparer" size="10"></label>
+      <label>编制日期 <input type="date" id="auditPrepared"></label>
+      <label>复核人 <input type="text" id="auditReviewer" size="10"></label>
+      <label>复核日期 <input type="date" id="auditReviewed"></label>
+    </div>
+    <p class="hint">可直接编辑四项登记信息，应用后更新目录及其联动表头。留空的字段沿用底稿原值。</p>
+    <div class="row batchActions">
+      <label for="auditVouchers">凭证编号</label>
+      <textarea id="auditVouchers" rows="3" cols="32" placeholder="可粘贴项目清单；留空从全量序时账选取"></textarea>
+      <label><input id="auditProcedures" type="checkbox" checked> 汇入实质性程序</label>
+      <label><input id="auditFinalize" type="checkbox" checked> 更新审定表、执行状态和审计说明</label>
+    </div>
+    <div class="row batchActions">
+      <label>用于隐藏空表的原始模板（可选） <input type="file" id="auditBaseline" accept=".xlsx,.xlsm"></label>
+    </div>
+    <details id="auditSheetPicker" class="batchActions hidden">
+      <summary>选择导出时显示的工作表</summary>
+      <p class="hint">未勾选的工作表会隐藏，公式引用仍保留。手动勾选优先于自动隐藏空表。</p>
+      <div id="auditSheets" class="auditSheets"></div>
+    </details>
+    <div class="row batchActions">
+      <button id="genAudit" type="button" disabled>一键应用并下载</button>
+      <p id="auditStatus" class="hint" aria-live="polite"></p>
+    </div>
+    <p class="hint">使用 Excel 保真模式。程序执行人联动编制人，结论按勾稽和核对结果显示。原始凭证的核对结果由实际执行人员登记。</p>
+  </section>
+
+  <section class="card" id="singleMode">
     <h2>① 底稿模板</h2>
     <div class="row">
       <input type="file" id="tplFile" accept=".xlsx,.xlsm">
@@ -95,6 +302,10 @@
 
 <script src="vendor/xlsx.full.min.js"></script>
 <script src="core.js"></script>
+<script src="expense-core.js"></script>
+<script src="audit.js"></script>
+<script src="sap-ed.js"></script>
+<script src="ed-rows.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

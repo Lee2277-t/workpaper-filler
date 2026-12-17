@@ -2,6 +2,7 @@ node_modules/
 *.log
 test/local-paths.ps1
 dist/
+/work/
 *.zip
 Thumbs.db
 .DS_Store

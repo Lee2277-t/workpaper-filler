@@ -11,9 +11,9 @@ $staging = Join-Path $env:TEMP ("letter-pack-" + [guid]::NewGuid().ToString("N")
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 $files = @(
-    "index.html", "app.js", "app.css", "core.js",
+    "index.html", "app.js", "app.css", "core.js", "expense-core.js",
     "vendor\xlsx.full.min.js",
-    "README.md", "LICENSE"
+    "README.md", "LICENSE", "excel-local.ps1", "Start-Excel-Mode.cmd", "audit.js", "sap-ed.js", "ed-rows.js"
 )
 
 try {

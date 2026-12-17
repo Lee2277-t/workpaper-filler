@@ -35,3 +35,49 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 footer { max-width: 1080px; margin: 0 auto; padding: 0 24px 40px; color: var(--muted); font-size: 12.5px; }
 
 .byFormula { color: #6b7280; font-size: 12.5px; }
+
+.batchHeading { justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+.batchHeading h2, .batchHeading .hint { margin: 0; }
+.batchHeading a { color: var(--accent); }
+.batchFiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+.batchFiles > div { min-width: 0; }
+.batchFiles label { display: block; margin-bottom: 5px; color: var(--fg); font-weight: 600; }
+.batchFiles input, .batchFiles select { max-width: 100%; }
+.batchFiles select { margin-top: 6px; }
+.batchActions { margin-top: 14px; }
+.batchActions .hint { margin: 0; }
+.auditSheets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 8px 16px; margin-top: 10px; }
+.auditSheets label { display: flex; align-items: start; gap: 6px; }
+#auditSheetPicker summary, .batchSheetPicker summary, #sapImport summary { cursor: pointer; }
+#sapImport .batchFiles { margin-top: 8px; }
+#auditSheetPicker .hint { margin-top: 8px; }
+.batchSheetPicker { margin-top: 5px; }
+.batchSheetPicker .auditSheets { grid-template-columns: 1fr; max-height: 230px; overflow-y: auto; }
+#batchRows td { white-space: normal; vertical-align: top; }
+#batchRows td:first-child { min-width: 120px; overflow-wrap: anywhere; }
+#batchRows td:last-child { min-width: 155px; }
+#batchRows select { display: block; max-width: 190px; }
+#batchRows select + select { margin-top: 5px; }
+#batchRows textarea { width: 130px; max-width: 100%; font: inherit; }
+.batchReady { color: #167044; }
+.batchPending { color: var(--warn); }
+.subHead { margin: 14px 0 6px; font-size: 14px; font-weight: 600; color: var(--fg); }
+th.num { text-align: right; }
+.expCellList { max-height: 180px; overflow-y: auto; margin: 6px 0 0; padding: 6px 10px; background: #fafbfc; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; white-space: pre-wrap; }
+.expWarn { color: var(--warn); font-size: 12.5px; margin-top: 4px; }
+.expBad { color: var(--bad); font-size: 12.5px; margin-top: 4px; }
+.expOk { color: #167044; font-size: 12.5px; }
+#expMappingBody td, #expTemplateBody td, #optRows td { white-space: normal; vertical-align: top; }
+#expMappingBody select { max-width: 190px; }
+
+@media (max-width: 640px) {
+  .card input[type="file"], .card .row > label, #openBox { max-width: 100%; min-width: 0; }
+  #batchTable thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #batchRows, #batchRows tr, #batchRows td { display: block; }
+  #batchRows tr { border-top: 1px solid var(--line); padding: 8px 0; }
+  #batchRows td { border: 0; padding: 4px 0; }
+  #batchRows td:first-child { font-weight: 600; }
+  #batchRows td:empty { display: none; }
+  #batchRows td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12.5px; }
+  #batchRows select, #batchRows textarea { max-width: 100%; }
+}
