@@ -8,6 +8,8 @@
 
 **[在线试用（免安装）](https://lee2277-t.github.io/workpaper-filler/)** · **[下载最新版 ZIP](https://github.com/Lee2277-t/workpaper-filler/releases/latest)** · 离线单页 HTML，双击 `index.html` 就能用：文件在本机浏览器里读，不上传。
 
+> **工具链分工**：免安装单页体验 → **本项目**；Python/Word/Excel 批量保真填写 → [workpaper-quickfill](https://github.com/Lee2277-t/workpaper-quickfill)；交付前独立验收门禁 → [workpaper-verifier](https://github.com/Lee2277-t/workpaper-verifier)。
+
 ![底稿填充助手界面](docs/preview.png)
 
 ### 3 步演示
