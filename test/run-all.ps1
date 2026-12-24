@@ -17,7 +17,7 @@ $node = Find-Exe $env:DSH_NODE "node"
 Write-Host "node: $node"
 Write-Host ""
 
-$suites = @("core", "expense", "fixes", "limits", "export", "ui-smoke")
+$suites = @("core", "expense", "fixes", "limits", "export", "ui-smoke", "fill-batch")
 $total = 0
 $failed = @()
 

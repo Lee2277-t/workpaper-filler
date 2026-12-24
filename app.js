@@ -965,7 +965,36 @@
     });
   }
 
-  function fillWithExcel(file, result) {
+  function excelJsonRequest(route, job) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', route);
+      xhr.responseType = 'text';
+      xhr.setRequestHeader('X-Excel-Token', excelToken);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.onload = function () {
+        if (xhr.status === 200) {
+          try { resolve(JSON.parse(xhr.responseText || '{}')); }
+          catch (e) { reject(new Error('无法解析本机 Excel 批量响应。')); }
+        } else {
+          var err = new Error(xhr.responseText || ('Excel 服务返回错误：' + xhr.status));
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = function () { reject(new Error('无法连接本机 Excel 模式，请重新启动。')); };
+      xhr.send(JSON.stringify(job));
+    });
+  }
+
+  function decodeBase64Bytes(b64) {
+    var bin = atob(b64 || '');
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function buildExcelJob(file, result) {
     var job = result.jobs ? { sheets: result.jobs, hide: result.hide, show: result.show } : {
       sheet: result.sheet, plan: result.plan, insertRow: result.insertRow,
       insertCount: result.insertCount, boundaries: result.boundaries, hide: result.hide, show: result.show
@@ -975,10 +1004,32 @@
       reader.onload = function () {
         job.extension = /\.xlsm$/i.test(file.name) ? 'xlsm' : 'xlsx';
         job.template = reader.result.slice(reader.result.indexOf(',') + 1);
-        resolve(excelRequest('/excel/fill', job));
+        resolve(job);
       };
       reader.onerror = function () { reject(new Error('读取原始模板失败。')); };
       reader.readAsDataURL(file);
+    });
+  }
+
+  function fillWithExcel(file, result) {
+    return buildExcelJob(file, result).then(function (job) {
+      return excelRequest('/excel/fill', job);
+    });
+  }
+
+  function fillBatchWithExcel(readyJobs) {
+    return Promise.all(readyJobs.map(function (job, idx) {
+      return buildExcelJob(job.item.file, job.result).then(function (payload) {
+        payload.id = idx;
+        return payload;
+      });
+    })).then(function (payloads) {
+      return excelJsonRequest('/excel/fill-batch', { jobs: payloads }).then(function (resp) {
+        if (!resp || !Array.isArray(resp.results)) {
+          throw new Error('本机 Excel 批量响应格式无效。');
+        }
+        return resp.results;
+      });
     });
   }
 
@@ -1196,16 +1247,44 @@
     if (excelToken) {
       batch.running = true;
       $('genBatch').disabled = true;
-      jobs.reduce(function (ready, job) {
-        return ready.then(function () {
-          if (!job.result.plan) { record(job); return; }
-          $('batchSummary').textContent = 'Excel 正在填写 ' + job.item.name + '…';
-          return fillWithExcel(job.item.file, job.result).then(function (bytes) {
-            XLSX.CFB.utils.cfb_add(zip, job.file, bytes);
-            record(job);
-          }).catch(function (error) { record(job, error); });
-        });
-      }, Promise.resolve()).then(complete);
+      var readyJobs = jobs.filter(function (job) { return !!job.result.plan; });
+      var runSequential = function () {
+        return jobs.reduce(function (ready, job) {
+          return ready.then(function () {
+            if (!job.result.plan) { record(job); return; }
+            $('batchSummary').textContent = 'Excel 正在填写 ' + job.item.name + '…';
+            return fillWithExcel(job.item.file, job.result).then(function (bytes) {
+              XLSX.CFB.utils.cfb_add(zip, job.file, bytes);
+              record(job);
+            }).catch(function (error) { record(job, error); });
+          });
+        }, Promise.resolve());
+      };
+      if (readyJobs.length > 1) {
+        $('batchSummary').textContent = 'Excel 正在批量填写 ' + readyJobs.length + ' 份模板…';
+        fillBatchWithExcel(readyJobs).then(function (results) {
+          var byIdx = Object.create(null);
+          results.forEach(function (entry) { byIdx[entry.index] = entry; });
+          var readyPos = 0;
+          jobs.forEach(function (job) {
+            if (!job.result.plan) { record(job); return; }
+            var entry = byIdx[readyPos++];
+            if (!entry || !entry.ok || !entry.data) {
+              record(job, new Error((entry && entry.error) || '批量返回缺少文件数据。'));
+              return;
+            }
+            try {
+              XLSX.CFB.utils.cfb_add(zip, job.file, decodeBase64Bytes(entry.data));
+              record(job);
+            } catch (err) { record(job, err); }
+          });
+        }).catch(function (error) {
+          if (error && error.status === 404) return runSequential();
+          jobs.forEach(function (job) { record(job, job.result.plan ? error : null); });
+        }).then(complete);
+      } else {
+        runSequential().then(complete);
+      }
     } else {
       jobs.forEach(function (job) {
         try {

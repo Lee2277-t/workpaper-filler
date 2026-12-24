@@ -1,6 +1,7 @@
 ﻿param([switch]$NoBrowser)
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName Microsoft.VisualBasic
 $work = Join-Path $PSScriptRoot 'work'
 $instanceFile = Join-Path $work 'excel-local.json'
 $assetTypes = @{
@@ -32,25 +33,354 @@ function Send-Text($context, [int]$status, [string]$message) {
     Send-Response $context $status 'text/plain; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($message))
 }
 
-function Write-Workbook($job) {
+function Set-RangeValue2Bulk($range, [object[,]]$values) {
+    [void][Microsoft.VisualBasic.Interaction]::CallByName(
+        $range,
+        'Value2',
+        [Microsoft.VisualBasic.CallType]::Let,
+        $values
+    )
+}
+
+function Add-RectBatchBlocks([System.Collections.Generic.List[object]]$blocks, $ops, [bool]$isTextPool, [System.Collections.Generic.List[object]]$perCellOps) {
+    if ($ops.Count -eq 0) { return }
+    $byRow = [System.Collections.Generic.SortedDictionary[int, System.Collections.Generic.SortedDictionary[int, object]]]::new()
+    foreach ($op in $ops) {
+        if (-not $byRow.ContainsKey($op.Row)) {
+            $byRow[$op.Row] = [System.Collections.Generic.SortedDictionary[int, object]]::new()
+        }
+        $byRow[$op.Row][$op.Col] = $op
+    }
+    $activeBySpan = @{}
+    foreach ($r in $byRow.Keys) {
+        $colMap = $byRow[$r]
+        $cols = @($colMap.Keys)
+        $spans = [System.Collections.Generic.List[object]]::new()
+        $spanStart = $cols[0]
+        $spanEnd = $cols[0]
+        for ($i = 1; $i -lt $cols.Count; $i++) {
+            if ($cols[$i] -eq ($spanEnd + 1)) {
+                $spanEnd = $cols[$i]
+            } else {
+                $spans.Add(@($spanStart, $spanEnd))
+                $spanStart = $cols[$i]
+                $spanEnd = $cols[$i]
+            }
+        }
+        $spans.Add(@($spanStart, $spanEnd))
+
+        $nextActive = @{}
+        foreach ($sp in $spans) {
+            $c0 = $sp[0]; $c1 = $sp[1]
+            $key = "$c0`:$c1"
+            $rowOps = @(for ($c = $c0; $c -le $c1; $c++) { $colMap[$c] })
+            if ($activeBySpan.ContainsKey($key)) {
+                $blk = $activeBySpan[$key]
+                if ($blk.EndRow -eq ($r - 1) -and ($r - $blk.StartRow + 1) -le 2000) {
+                    $blk.EndRow = $r
+                    $blk.Rows.Add($rowOps)
+                    $nextActive[$key] = $blk
+                    continue
+                }
+                $blocks.Add($blk)
+                $activeBySpan.Remove($key)
+            }
+            $newRows = [System.Collections.Generic.List[object]]::new()
+            $newRows.Add($rowOps)
+            $nextActive[$key] = [pscustomobject]@{
+                StartRow = $r
+                EndRow   = $r
+                StartCol = $c0
+                EndCol   = $c1
+                IsText   = $isTextPool
+                Rows     = $newRows
+            }
+        }
+        foreach ($k in @($activeBySpan.Keys)) {
+            if (-not $nextActive.ContainsKey($k)) {
+                $blocks.Add($activeBySpan[$k])
+            }
+        }
+        $activeBySpan = $nextActive
+    }
+    foreach ($k in $activeBySpan.Keys) {
+        $blocks.Add($activeBySpan[$k])
+    }
+}
+
+function New-ColumnSegment($sheet, [int]$cNum, [int]$r0, [int]$r1, [System.Collections.Generic.List[object]]$targetList) {
+    if ($r1 -gt $r0) {
+        $segRange = $sheet.Range($sheet.Cells.Item($r0, $cNum), $sheet.Cells.Item($r1, $cNum))
+        $ha = $segRange.HasArray
+        $hf = $segRange.HasFormula
+        $mc = $segRange.MergeCells
+        $vals = $segRange.Value2
+        $noArray = ($ha -is [bool]) -and (-not $ha)
+        $noFormula = ($hf -is [bool]) -and (-not $hf)
+        $noMerge = ($mc -is [bool]) -and (-not $mc)
+        $formulaRows = [System.Collections.Generic.HashSet[int]]::new()
+        $checkFormulaPerCell = $false
+        if ($noArray -and -not $noFormula) {
+            $fRng = $null
+            try { $fRng = $segRange.SpecialCells(-4123) } catch { $fRng = $null }
+            if ($null -ne $fRng) {
+                foreach ($area in $fRng.Areas) {
+                    $aStart = [int]$area.Row
+                    $aEnd = $aStart + [int]$area.Rows.Count - 1
+                    for ($ar = $aStart; $ar -le $aEnd; $ar++) { [void]$formulaRows.Add($ar) }
+                }
+            } else {
+                $checkFormulaPerCell = $true
+            }
+        }
+        $targetList.Add([pscustomobject]@{
+            StartRow            = $r0
+            EndRow              = $r1
+            NoArray             = $noArray
+            NoFormula           = $noFormula
+            NoMerge             = $noMerge
+            CheckFormulaPerCell = $checkFormulaPerCell
+            FormulaRows         = $formulaRows
+            Values              = $vals
+        })
+    } else {
+        $targetList.Add([pscustomobject]@{
+            StartRow            = $r0
+            EndRow              = $r1
+            NoArray             = $false
+            NoFormula           = $false
+            NoMerge             = $false
+            CheckFormulaPerCell = $true
+            FormulaRows         = $null
+            Values              = $null
+        })
+    }
+}
+
+function Find-ColumnSegment($segList, [int]$row) {
+    $lo = 0; $hi = $segList.Count - 1
+    while ($lo -le $hi) {
+        $mid = [int](($lo + $hi) / 2)
+        $seg = $segList[$mid]
+        if ($row -lt $seg.StartRow) { $hi = $mid - 1 }
+        elseif ($row -gt $seg.EndRow) { $lo = $mid + 1 }
+        else { return $seg }
+    }
+    return $null
+}
+
+function Invoke-SheetPlan($sheet, $plan, [string]$sheetName, $notes) {
+    if ($null -eq $plan) { return }
+    $ops = [System.Collections.Generic.List[object]]::new()
+    $orderIdx = 0
+    foreach ($item in $plan) {
+        if ($null -eq $item -or $null -eq $item.cells) { continue }
+        $r = [int]$item.row + 1
+        foreach ($write in $item.cells) {
+            $c = [int]$write.col + 1
+            $hasPrev = ($null -ne $write.PSObject.Properties['previous'])
+            $prevVal = if ($hasPrev) { [string]$write.previous } else { $null }
+            $hasFormula = [bool]$write.formula
+            $hasPrevFormula = [bool]($hasFormula -and $write.previousFormula)
+            $isText = [bool]$write.text
+            $hasNote = [bool]$write.note
+            $ops.Add([pscustomobject]@{
+                Order          = $orderIdx
+                Row            = $r
+                Col            = $c
+                Write          = $write
+                HasPrev        = $hasPrev
+                PrevVal        = $prevVal
+                HasFormula     = $hasFormula
+                HasPrevFormula = $hasPrevFormula
+                IsText         = $isText
+                HasNote        = $hasNote
+                IsMerged       = $false
+                ForcePerCell   = $false
+            })
+            $orderIdx++
+        }
+    }
+    if ($ops.Count -eq 0) { return }
+
+    # 1. Pre-read contiguous/nearby column segments for bulk safety inspection
+    $rowsByCol = @{}
+    foreach ($op in $ops) {
+        if (-not $rowsByCol.ContainsKey($op.Col)) {
+            $rowsByCol[$op.Col] = [System.Collections.Generic.HashSet[int]]::new()
+        }
+        [void]$rowsByCol[$op.Col].Add($op.Row)
+    }
+
+    $segmentsByCol = @{}
+    foreach ($col in $rowsByCol.Keys) {
+        $sortedRows = @($rowsByCol[$col] | Sort-Object)
+        $segList = [System.Collections.Generic.List[object]]::new()
+        $segStart = $sortedRows[0]
+        $segEnd = $sortedRows[0]
+        for ($i = 1; $i -lt $sortedRows.Count; $i++) {
+            $rv = $sortedRows[$i]
+            if (($rv - $segEnd) -le 32 -and ($rv - $segStart) -lt 2000) {
+                $segEnd = $rv
+            } else {
+                New-ColumnSegment $sheet $col $segStart $segEnd $segList
+                $segStart = $rv
+                $segEnd = $rv
+            }
+        }
+        New-ColumnSegment $sheet $col $segStart $segEnd $segList
+        $segmentsByCol[$col] = $segList
+    }
+
+    # 2. Validate every target cell in original plan order (preserving exact safety gates & errors)
+    $seenCoords = @{}
+    foreach ($op in $ops) {
+        $coordKey = "$($op.Row),$($op.Col)"
+        $isDup = $seenCoords.ContainsKey($coordKey)
+        if ($isDup) {
+            $seenCoords[$coordKey].ForcePerCell = $true
+            $op.ForcePerCell = $true
+        }
+        $seg = Find-ColumnSegment $segmentsByCol[$op.Col] $op.Row
+        $canFastCheck = (-not $isDup) -and ($null -ne $seg) -and ($seg.EndRow -gt $seg.StartRow) -and
+            $seg.NoArray -and (-not $seg.CheckFormulaPerCell) -and (-not $op.HasPrevFormula) -and
+            ($seg.NoFormula -or (-not $seg.FormulaRows.Contains($op.Row)))
+
+        if ($canFastCheck) {
+            $existingVal = $seg.Values[($op.Row - $seg.StartRow + 1), 1]
+            $replace = $op.HasPrev -and ([string]$existingVal -ceq $op.PrevVal)
+            if ($null -ne $existingVal -and !$replace) {
+                $cell = $sheet.Cells.Item($op.Row, $op.Col)
+                throw ('Excel 检查到目标格已有公式或内容 ' + $cell.Address() + '。')
+            }
+            if (-not $seg.NoMerge) {
+                $cell = $sheet.Cells.Item($op.Row, $op.Col)
+                $cellMerged = [bool]$cell.MergeCells
+                if ($cellMerged -and $cell.MergeArea.Cells.Item(1, 1).Address() -ne $cell.Address()) {
+                    throw ('Excel 检查到目标格是合并从属格 ' + $cell.Address() + '。')
+                }
+                $op.IsMerged = $cellMerged
+            }
+        } else {
+            $cell = $sheet.Cells.Item($op.Row, $op.Col)
+            $cellVal = $cell.Value2
+            $replace = $op.HasPrev -and ([string]$cellVal -ceq $op.PrevVal)
+            $cellHasFormula = [bool]$cell.HasFormula
+            $replaceFormula = $op.HasPrevFormula -and $cellHasFormula -and
+                ([string]$cell.Formula -ceq [string]$op.Write.previousFormula)
+            if ([bool]$cell.HasArray -or (!$replaceFormula -and ($cellHasFormula -or ($null -ne $cellVal -and !$replace)))) {
+                throw ('Excel 检查到目标格已有公式或内容 ' + $cell.Address() + '。')
+            }
+            $cellMerged = [bool]$cell.MergeCells
+            if ($cellMerged -and $cell.MergeArea.Cells.Item(1, 1).Address() -ne $cell.Address()) {
+                throw ('Excel 检查到目标格是合并从属格 ' + $cell.Address() + '。')
+            }
+            $op.IsMerged = $cellMerged
+        }
+        $seenCoords[$coordKey] = $op
+    }
+
+    # 3. Partition into batchable rectangular blocks (numeric & safe short text) and per-cell writes
+    $numericOps = [System.Collections.Generic.List[object]]::new()
+    $textOps = [System.Collections.Generic.List[object]]::new()
+    $perCellOps = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($op in $ops) {
+        if ($op.ForcePerCell -or $op.HasFormula -or $op.HasNote -or $op.HasPrev -or $op.IsMerged) {
+            $perCellOps.Add($op)
+        } elseif ($op.IsText) {
+            $txt = [string]$op.Write.value
+            if ($txt.Length -le 250) { $textOps.Add($op) } else { $perCellOps.Add($op) }
+        } else {
+            $numericOps.Add($op)
+        }
+    }
+
+    $blocks = [System.Collections.Generic.List[object]]::new()
+    Add-RectBatchBlocks $blocks $numericOps $false $perCellOps
+    Add-RectBatchBlocks $blocks $textOps $true $perCellOps
+
+    foreach ($blk in $blocks) {
+        $h = $blk.EndRow - $blk.StartRow + 1
+        $w = $blk.EndCol - $blk.StartCol + 1
+        if (($h * $w) -le 1) {
+            $perCellOps.Add($blk.Rows[0][0])
+            continue
+        }
+        $arr = New-Object 'object[,]' $h, $w
+        for ($ri = 0; $ri -lt $h; $ri++) {
+            $rowOps = $blk.Rows[$ri]
+            for ($ci = 0; $ci -lt $w; $ci++) {
+                $wItem = $rowOps[$ci].Write
+                if ($blk.IsText) {
+                    $arr[$ri, $ci] = "'" + [string]$wItem.value
+                } else {
+                    $arr[$ri, $ci] = [double]$wItem.value
+                }
+            }
+        }
+        $rng = $sheet.Range($sheet.Cells.Item($blk.StartRow, $blk.StartCol), $sheet.Cells.Item($blk.EndRow, $blk.EndCol))
+        Set-RangeValue2Bulk $rng $arr
+    }
+
+    if ($perCellOps.Count -gt 0) {
+        $orderedFallback = @($perCellOps | Sort-Object Order)
+        foreach ($op in $orderedFallback) {
+            $cell = $sheet.Cells.Item($op.Row, $op.Col)
+            $write = $op.Write
+            if ($op.HasFormula) { $cell.Formula = [string]$write.formula }
+            elseif ($op.IsText) { $cell.Value2 = "'" + [string]$write.value }
+            else { $cell.Value2 = [double]$write.value }
+            if ($op.HasNote) {
+                $notes.Add(@{ Sheet = $sheetName; Address = $cell.Address(); Text = [string]$write.note })
+            }
+        }
+    }
+}
+
+function Write-Workbook($job, $ExcelApp = $null) {
     $extension = [string]$job.extension
+    if (-not $extension -and $job.templatePath) {
+        $extension = [IO.Path]::GetExtension([string]$job.templatePath).TrimStart('.').ToLowerInvariant()
+    }
     if ($extension -notin @('xlsx', 'xlsm')) { throw '模板须为 XLSX 或 XLSM。' }
     $filePath = Join-Path $work (([guid]::NewGuid().ToString('N')) + '.' + $extension)
-    $excel = $null
+    $ownsExcel = ($null -eq $ExcelApp)
+    $excel = $ExcelApp
     $book = $null
+    $prevScreenUpdating = $true
+    $hasPrevScreen = $false
+    $calculation = $null
+    $calcSaved = $false
+    $calcRestored = $false
     try {
-        [IO.File]::WriteAllBytes($filePath, [Convert]::FromBase64String($job.template))
-        $excel = New-Object -ComObject Excel.Application
-        $excel.Visible = $false
-        $excel.DisplayAlerts = $false
-        $excel.EnableEvents = $false
-        $excel.AutomationSecurity = 3
+        if ($job.template) {
+            [IO.File]::WriteAllBytes($filePath, [Convert]::FromBase64String($job.template))
+        } elseif ($job.templatePath) {
+            [IO.File]::Copy([string]$job.templatePath, $filePath, $true)
+        } else {
+            throw '未提供模板数据。'
+        }
+        if ($ownsExcel) {
+            $excel = New-Object -ComObject Excel.Application
+            $excel.Visible = $false
+            $excel.ScreenUpdating = $false
+            $excel.DisplayAlerts = $false
+            $excel.EnableEvents = $false
+            $excel.AutomationSecurity = 3
+        } else {
+            $prevScreenUpdating = $excel.ScreenUpdating
+            $hasPrevScreen = $true
+            $excel.ScreenUpdating = $false
+        }
         $book = $excel.Workbooks.Open($filePath, 0, $false)
         if ($book.ReadOnly) { throw 'Excel 以只读方式打开了模板。' }
-        $tasks = if ($job.sheets) { @($job.sheets) } else { @($job) }
+        $hasSheetsProp = ($null -ne $job.PSObject.Properties['sheets'] -and $null -ne $job.sheets)
+        $tasks = @(if ($hasSheetsProp) { $job.sheets } else { $job })
         $notes = [System.Collections.Generic.List[object]]::new()
         $calculation = $excel.Calculation
-        if ($job.sheets) { $excel.Calculation = -4135 }
+        $calcSaved = $true
+        $excel.Calculation = -4135
         foreach ($task in $tasks) {
             $sheet = $book.Worksheets.Item([string]$task.sheet)
             $count = [int]$task.insertCount
@@ -67,11 +397,11 @@ function Write-Workbook($job) {
                         $geometry[$r] = @($row.RowHeight, $row.Hidden)
                     }
                     $sheet.Range(('A{0}:{1}{2}' -f $first, $width, $last)).Insert(-4121, 0) | Out-Null
-                    $source = $sheet.Range(('A{0}:{1}{0}' -f ($last + 1), $width))
+                    if (!$task.insertBlank) {
+                        $source = $sheet.Range(('A{0}:{1}{0}' -f ($last + 1), $width))
+                        $source.Copy($sheet.Range(('A{0}:{1}{2}' -f $first, $width, $last))) | Out-Null
+                    }
                     for ($r = $first; $r -le $oldLast + $count; $r++) {
-                        if ($r -le $last -and !$task.insertBlank) {
-                            $source.Copy($sheet.Range(('A{0}:{1}{0}' -f $r, $width))) | Out-Null
-                        }
                         $row = $sheet.Range("A$r").EntireRow
                         $expected = $geometry[[Math]::Max($first, $r - $count)]
                         if ($row.RowHeight -ne $expected[0]) { $row.RowHeight = $expected[0] }
@@ -80,38 +410,21 @@ function Write-Workbook($job) {
                 } else {
                     $sheet.Range(('A{0}:A{1}' -f $first, $last)).EntireRow.Insert(-4121) | Out-Null
                     $sourceRow = $sheet.Range(('A{0}' -f ($last + 1))).EntireRow
-                    for ($r = $first; $r -le $last; $r++) { $sourceRow.Copy($sheet.Range("A$r").EntireRow) | Out-Null }
+                    $sourceRow.Copy($sheet.Range(('A{0}:A{1}' -f $first, $last)).EntireRow) | Out-Null
                 }
-                foreach ($fix in $task.boundaries) {
-                    $cell = $sheet.Range([string]$fix.address)
-                    $formula = [string]$cell.Formula
-                    $pattern = '(?<![\w.$!:])' + [regex]::Escape([string]$fix.expected).Replace(':', '\s*:\s*') + '(?![\w.$!:])'
-                    $matches = [regex]::Matches($formula, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-                    if ($matches.Count -ne 1) { throw ('Excel 插行后无法核对合计公式 ' + $fix.address + '。') }
-                    $match = $matches[0]
-                    $cell.Formula = $formula.Substring(0, $match.Index) + $fix.replacement + $formula.Substring($match.Index + $match.Length)
-                }
-            }
-            foreach ($item in $task.plan) {
-                foreach ($write in $item.cells) {
-                    $cell = $sheet.Cells.Item(([int]$item.row + 1), ([int]$write.col + 1))
-                    $replace = $null -ne $write.PSObject.Properties['previous'] -and [string]$cell.Value2 -ceq $write.previous
-                    $replaceFormula = $write.formula -and $write.previousFormula -and $cell.HasFormula -and
-                        [string]$cell.Formula -ceq $write.previousFormula
-                    if ($cell.HasArray -or (!$replaceFormula -and ($cell.HasFormula -or ($null -ne $cell.Value2 -and !$replace)))) {
-                        throw ('Excel 检查到目标格已有公式或内容 ' + $cell.Address() + '。')
-                    }
-                    if ($cell.MergeCells -and $cell.MergeArea.Cells.Item(1, 1).Address() -ne $cell.Address()) {
-                        throw ('Excel 检查到目标格是合并从属格 ' + $cell.Address() + '。')
-                    }
-                    if ($write.formula) { $cell.Formula = [string]$write.formula }
-                    elseif ($write.text) { $cell.Value2 = "'" + [string]$write.value }
-                    else { $cell.Value2 = [double]$write.value }
-                    if ($write.note) {
-                        $notes.Add(@{ Sheet = [string]$task.sheet; Address = $cell.Address(); Text = [string]$write.note })
+                if ($task.boundaries) {
+                    foreach ($fix in $task.boundaries) {
+                        $cell = $sheet.Range([string]$fix.address)
+                        $formula = [string]$cell.Formula
+                        $pattern = '(?<![\w.$!:])' + [regex]::Escape([string]$fix.expected).Replace(':', '\s*:\s*') + '(?![\w.$!:])'
+                        $matches = [regex]::Matches($formula, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                        if ($matches.Count -ne 1) { throw ('Excel 插行后无法核对合计公式 ' + $fix.address + '。') }
+                        $match = $matches[0]
+                        $cell.Formula = $formula.Substring(0, $match.Index) + $fix.replacement + $formula.Substring($match.Index + $match.Length)
                     }
                 }
             }
+            Invoke-SheetPlan $sheet $task.plan ([string]$task.sheet) $notes
             if ($task.plainNote) { $sheet.Range([string]$task.plainNote).Font.ColorIndex = -4105 }
             if ($task.deleteRows) {
                 $deleted = @($task.deleteRows | Sort-Object -Descending)
@@ -152,7 +465,9 @@ function Write-Workbook($job) {
                 $book.Sheets.Item([string]$job.show[0]).Activate()
             }
         } elseif ($job.hide) {
-            $book.Worksheets.Item('目录').Activate()
+            $dirSheet = $null
+            try { $dirSheet = $book.Worksheets.Item('目录') } catch { $dirSheet = $null }
+            if ($dirSheet) { $dirSheet.Activate() }
         }
         if ($job.hide) {
             foreach ($name in $job.hide) {
@@ -160,14 +475,18 @@ function Write-Workbook($job) {
                 if ($sheet.Visible -eq -1) { $sheet.Visible = 0 }
             }
         }
-        if ($job.sheets) {
-            $excel.Calculation = $calculation
-            $excel.Calculate()
-        }
+        $excel.Calculation = $calculation
+        $calcRestored = $true
+        $recalcMode = if ($null -ne $job.PSObject.Properties['recalculate']) { [string]$job.recalculate } else { '' }
+        if ($recalcMode -eq 'rebuild') { $excel.CalculateFullRebuild() }
+        elseif ($recalcMode -eq 'full') { $excel.CalculateFull() }
+        else { $excel.Calculate() }
         $book.Save()
         if ($notes.Count) {
             # Excel can reject new notes until the workbook is reopened after inserting sample rows.
             $book.Close($false)
+            try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($book) } catch {}
+            $book = $null
             $book = $excel.Workbooks.Open($filePath, 0, $false)
             if ($book.ReadOnly) { throw 'Excel 以只读方式打开了待加批注的底稿。' }
             foreach ($note in $notes) {
@@ -180,18 +499,29 @@ function Write-Workbook($job) {
         }
         try { $book.Close($false) } catch {
             Write-Warning $_.Exception.Message
-            try { $excel.Quit() } catch { Write-Warning $_.Exception.Message }
+            if ($ownsExcel) { try { $excel.Quit() } catch { Write-Warning $_.Exception.Message } }
         }
+        try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($book) } catch {}
         $book = $null
         return ,([IO.File]::ReadAllBytes($filePath))
     } finally {
         try {
-            if ($book) { try { $book.Close($false) } catch { Write-Warning $_.Exception.Message } }
+            if ($book) {
+                if ($calcSaved -and -not $calcRestored -and $excel) {
+                    try { $excel.Calculation = $calculation } catch {}
+                }
+                try { $book.Close($false) } catch { Write-Warning $_.Exception.Message }
+                try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($book) } catch {}
+            }
         } finally {
             try {
-                if ($excel) {
-                    try { $excel.Quit() } catch { Write-Warning $_.Exception.Message }
-                    finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel) }
+                if ($ownsExcel) {
+                    if ($excel) {
+                        try { $excel.Quit() } catch { Write-Warning $_.Exception.Message }
+                        finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel) }
+                    }
+                } elseif ($hasPrevScreen -and $excel) {
+                    try { $excel.ScreenUpdating = $prevScreenUpdating } catch {}
                 }
             } finally {
                 if ([IO.File]::Exists($filePath)) { [IO.File]::Delete($filePath) }
@@ -362,6 +692,74 @@ function Optimize-Journal($job) {
     }
 }
 
+function Invoke-FillBatch($job) {
+    $batchJobs = @(if ($null -ne $job.PSObject.Properties['jobs'] -and $null -ne $job.jobs) { $job.jobs })
+    if ($batchJobs.Count -eq 0) { throw '请提供待处理的批量任务 jobs。' }
+    $batchExcel = $null
+    $results = [System.Collections.Generic.List[object]]::new()
+    $succeeded = 0
+    $failed = 0
+    try {
+        $batchExcel = New-Object -ComObject Excel.Application
+        $batchExcel.Visible = $false
+        $batchExcel.ScreenUpdating = $false
+        $batchExcel.DisplayAlerts = $false
+        $batchExcel.EnableEvents = $false
+        $batchExcel.AutomationSecurity = 3
+        for ($bi = 0; $bi -lt $batchJobs.Count; $bi++) {
+            $item = $batchJobs[$bi]
+            $resEntry = [ordered]@{ index = $bi; ok = $false }
+            if ($null -ne $item.PSObject.Properties['id'] -and $null -ne $item.id) {
+                $resEntry['id'] = $item.id
+            }
+            try {
+                if ($item.templatePath -and $item.outputPath) {
+                    if ([IO.Path]::GetFullPath([string]$item.templatePath) -ieq [IO.Path]::GetFullPath([string]$item.outputPath)) {
+                        throw 'outputPath 不能与 templatePath 相同。'
+                    }
+                }
+                $outBytes = Write-Workbook $item $batchExcel
+                $resEntry['ok'] = $true
+                $resEntry['size'] = $outBytes.Length
+                if ($item.outputPath) {
+                    $outFull = [IO.Path]::GetFullPath([string]$item.outputPath)
+                    $outDir = [IO.Path]::GetDirectoryName($outFull)
+                    if ($outDir -and -not [IO.Directory]::Exists($outDir)) {
+                        [IO.Directory]::CreateDirectory($outDir) | Out-Null
+                    }
+                    [IO.File]::WriteAllBytes($outFull, $outBytes)
+                    $resEntry['outputPath'] = $outFull
+                } else {
+                    $resEntry['data'] = [Convert]::ToBase64String($outBytes)
+                }
+                $succeeded++
+            } catch {
+                $resEntry['error'] = $_.Exception.Message
+                $failed++
+                $results.Add([pscustomobject]$resEntry)
+                if ($job.stopOnError) { break }
+                continue
+            }
+            $results.Add([pscustomobject]$resEntry)
+        }
+    } finally {
+        if ($batchExcel) {
+            try { $batchExcel.Quit() } catch { Write-Warning $_.Exception.Message }
+            finally {
+                try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($batchExcel) } catch {}
+                $batchExcel = $null
+            }
+        }
+    }
+    return ([ordered]@{
+        ok        = ($failed -eq 0)
+        total     = $batchJobs.Count
+        succeeded = $succeeded
+        failed    = $failed
+        results   = @($results)
+    } | ConvertTo-Json -Depth 10)
+}
+
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $sha = [Security.Cryptography.SHA256]::Create()
 try { $folderId = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($PSScriptRoot))).Replace('-', '').Substring(0, 16) }
@@ -407,7 +805,7 @@ try {
                     $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $route.TrimStart('/')))
                 }
                 Send-Response $context 200 $assetTypes[$route] $bytes
-            } elseif ($request.HttpMethod -eq 'POST' -and $route -in @('/excel/fill', '/excel/optimize-journal', '/excel/stop')) {
+            } elseif ($request.HttpMethod -eq 'POST' -and $route -in @('/excel/fill', '/excel/fill-batch', '/excel/optimize-journal', '/excel/stop')) {
                 if ($request.Headers['X-Excel-Token'] -cne $token) {
                     Send-Text $context 403 '页面会话已失效，请刷新后再试。'
                 } elseif ($route -eq '/excel/stop') {
@@ -417,12 +815,23 @@ try {
                     if (![Type]::GetTypeFromProgID('Excel.Application')) { throw '此电脑未安装桌面版 Microsoft Excel。' }
                     $reader = [IO.StreamReader]::new($request.InputStream, [Text.Encoding]::UTF8)
                     try { $job = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                    $bytes = if ($route -eq '/excel/optimize-journal') { Optimize-Journal $job } else { Write-Workbook $job }
-                    Send-Response $context 200 'application/octet-stream' $bytes
+                    if ($route -eq '/excel/fill-batch') {
+                        $payloadJson = Invoke-FillBatch $job
+                        Send-Response $context 200 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+                    } else {
+                        $bytes = if ($route -eq '/excel/optimize-journal') { Optimize-Journal $job } else { Write-Workbook $job }
+                        Send-Response $context 200 'application/octet-stream' $bytes
+                    }
                 }
             } else { Send-Text $context 404 '找不到此页面。' }
         } catch {
             try { Send-Text $context 422 $_.Exception.Message } catch { $context.Response.Abort() }
+        } finally {
+            $Error.Clear()
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
         }
     }
 } catch {
