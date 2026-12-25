@@ -1,0 +1,9 @@
+# workpaper-filler
+
+> Offline browser + optional local Excel helper for filling summarized journal entries into Excel audit workpaper detail sheets without breaking formulas, merged cells, or formatting. Supports Excel VBA macro generation and local `/excel/fill-batch` batch-fidelity writes.
+
+## Usage
+
+- Live demo: https://lee2277-t.github.io/workpaper-filler/
+- Local Excel mode: `Start-Excel-Mode.cmd` (`excel-local.ps1`)
+- Offline bundle: included in `audit-toolbox-v1.2.zip` (`v0.9.2`)
